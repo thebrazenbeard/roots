@@ -1,44 +1,43 @@
-"""Fail closed on tracked VS Code workspace startup execution.
-
-This is a source-tree check. It neither runs editor tasks nor certifies any
-already-installed workstation or extension.
-"""
-
+"""Reject editor auto-start and unrelated CLI session imports without executing them."""
+import ast
 import json
 from pathlib import Path
-import re
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def read_jsonc(path: Path) -> dict:
-    text = path.read_text(encoding="utf-8")
-    # Existing workspace JSON sometimes contains trailing commas. Restrict
-    # normalization to that syntax; reject anything else malformed.
-    return json.loads(re.sub(r",\s*(?=[}\]])", "", text))
+PACKAGE = "roots"
 
 
 class WorkspaceStartupSafetyTests(unittest.TestCase):
-    def test_no_folder_open_tasks(self):
-        tasks = read_jsonc(ROOT / ".vscode" / "tasks.json")
-        self.assertIsInstance(tasks.get("tasks", []), list)
-        for task in tasks.get("tasks", []):
-            self.assertNotEqual(task.get("runOptions", {}).get("runOn"), "folderOpen")
-            command = str(task.get("command", ""))
-            self.assertNotIn("public/fonts/fa-solid.lkf", command)
-
-    def test_workspace_does_not_enable_automatic_tasks(self):
-        settings = read_jsonc(ROOT / ".vscode" / "settings.json")
+    def test_workspace_does_not_start_tasks(self):
+        settings = json.loads((ROOT / ".vscode" / "settings.json").read_text(encoding="utf-8"))
+        tasks = json.loads((ROOT / ".vscode" / "tasks.json").read_text(encoding="utf-8"))
         self.assertEqual(settings.get("task.allowAutomaticTasks"), "off")
-        self.assertNotIn("tasks", settings, "no embedded startup tasks in settings")
+        self.assertNotIn("tasks", settings)
+        self.assertEqual(tasks.get("tasks"), [])
 
-    def test_no_pseudo_font_executable(self):
-        self.assertFalse(
-            list((ROOT / "public" / "fonts").glob("*.lkf")),
-            "unrecognized pseudo-font extension in tracked public assets",
-        )
+    def test_unrelated_startup_artifacts_are_absent(self):
+        for candidate in (".vscode/inq", ".vscode/ini", f"src/{PACKAGE}/utils/session.py"):
+            with self.subTest(candidate=candidate):
+                self.assertFalse((ROOT / candidate).exists())
+        self.assertFalse(list((ROOT / "public" / "fonts").glob("*.lkf")))
+
+    def test_package_does_not_import_unrelated_session_helpers(self):
+        names = {"utils.session", "utils.transport",
+                 f"{PACKAGE}.utils.session", f"{PACKAGE}.utils.transport"}
+        for path in (ROOT / "src" / PACKAGE).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports = {item.name for item in node.names}
+                elif isinstance(node, ast.ImportFrom):
+                    imports = {node.module or ""}
+                    imports.update(f"{node.module}.{item.name}" for item in node.names)
+                else:
+                    continue
+                with self.subTest(path=path, line=node.lineno):
+                    self.assertFalse(names.intersection(imports))
 
 
 if __name__ == "__main__":
